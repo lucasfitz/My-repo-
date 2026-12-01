@@ -227,7 +227,8 @@ function syncStatusText() {
       ? "🟢 In sync — changes arrive live"
       : `🟢 In sync — checking every ${Math.round(SYNC_T.pollQuiet / 1000)}s`;
     case "connecting": return "🟡 Connecting…";
-    case "stuck": return `🟠 In sync, except ${n} change${n === 1 ? "" : "s"} that can't upload yet — ` + syncFriendlyError(SYNC.statusMsg);
+    // The reason is listed per change in the detail below the status line.
+    case "stuck": return `🟠 In sync, except ${n} change${n === 1 ? "" : "s"} that can't upload yet`;
     case "error": return "🔴 Can't reach the shared database — " + syncFriendlyError(SYNC.statusMsg);
     default: return "⚪ Sync is off";
   }

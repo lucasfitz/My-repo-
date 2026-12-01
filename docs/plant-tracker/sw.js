@@ -1,5 +1,5 @@
 // Sprout service worker — offline-first app shell cache.
-const VERSION = "sprout-v60";
+const VERSION = "sprout-v61";
 const CACHE = VERSION;
 const ASSETS = [
   "./",
