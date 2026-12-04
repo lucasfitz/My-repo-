@@ -23,7 +23,7 @@
    the cloud, decides what a pull has yet to see). */
 "use strict";
 
-const SYNC_BUILD = "sync-3";
+const SYNC_BUILD = "sync-4";
 
 const SYNC = {
   client: null, clientKey: "",
@@ -42,6 +42,7 @@ const SYNC = {
   clockFloor: "",     // newest stamp seen from any phone
   hiddenAt: 0,
   dl: { budget: 0, got: 0 },
+  reach: "",          // why the cloud can't be reached: refused | gone | offline
   storedPhotos: null, // image names the cloud held at the last full sync
   log: [],            // recent errors, for the report
 };
@@ -199,6 +200,14 @@ function syncFriendlyError(msg) {
   if (/project is paused|is paused/i.test(m))
     return "the Supabase project is paused. Open supabase.com and press Restore on the project.";
   if (syncIsNetError(m)) {
+    // "Load failed" is all a browser says for three different things. The
+    // probe (syncProbe) has told them apart where it could.
+    if (SYNC.reach === "refused")
+      return "the Supabase project is answering but turning the app away. It is almost certainly paused, or over its free plan limit. Open supabase.com on a computer, open the project, and press Restore (or clear the usage warning). Nothing is lost: everything waiting here uploads once it is back.";
+    if (SYNC.reach === "gone")
+      return "this phone can't reach the project's address at all, though it is online. Turn off any VPN or content blocker for this app and try again. If the project was deleted in Supabase, the garden needs a new one.";
+    if (SYNC.reach === "offline")
+      return "this phone is offline. Changes are kept here and upload when it reconnects.";
     // Once this phone has synced before, the address is known good: this is
     // the connection, not the setup.
     const s = state.settings.sync;
@@ -215,6 +224,21 @@ function syncLogError(where, msg) {
   else SYNC.log.push({ at: new Date().toISOString(), where, msg });
   if (SYNC.log.length > 12) SYNC.log.splice(0, SYNC.log.length - 12);
   dbPut("settings", { key: "syncLog", value: SYNC.log }).catch(() => {});
+}
+
+/* Why can't we get through? A paused or over-quota Supabase project still
+   answers, but without the headers a browser needs to let the app read the
+   reply — so the app sees the same "Load failed" as having no signal. A
+   no-cors request can't read a reply either, but it does succeed or fail:
+   it succeeds if the server answered at all. */
+async function syncProbe() {
+  if (!navigator.onLine) return (SYNC.reach = "offline");
+  const s = state.settings.sync;
+  try {
+    await syncDeadline(fetch(s.url + "/rest/v1/?probe=" + Date.now(), { mode: "no-cors", cache: "no-store" }), 8000, "probing");
+    SYNC.reach = "refused";
+  } catch { SYNC.reach = "gone"; }
+  return SYNC.reach;
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +270,19 @@ function syncDetailHTML() {
   return line("Last synced", syncAgo(SYNC.lastOkAt)) +
     line("Waiting to upload", String(SYNC.pending)) +
     line("Live updates", SYNC.live ? "on" : "off — checking instead") +
-    SYNC.stuck.map(s => `<div class="sync-stuck">⚠️ ${esc(s.label)} — ${esc(syncFriendlyError(s.reason))}</div>`).join("");
+    syncStuckGroups().map(g => `<div class="sync-stuck">⚠️ ${esc(g.label)}${g.n > 1 ? ` ×${g.n}` : ""} — ${esc(syncFriendlyError(g.reason))}</div>`).join("");
+}
+
+// One line per kind of problem, not one per change: 148 identical lines say
+// nothing a count doesn't.
+function syncStuckGroups() {
+  const groups = new Map();
+  for (const s of SYNC.stuck) {
+    const k = s.label + "|" + s.reason;
+    if (!groups.has(k)) groups.set(k, { label: s.label, reason: s.reason, n: 0 });
+    groups.get(k).n++;
+  }
+  return [...groups.values()];
 }
 
 function syncRefreshDetail() {
@@ -271,7 +307,7 @@ async function syncReport() {
   out.push(`Sprout sync report — ${new Date().toISOString()}`);
   out.push(`Build ${SYNC_BUILD} · app shell ${state.swVersion || "?"} · phone of ${state.settings.activeUser}`);
   out.push(`Status: ${syncStatusText()}`);
-  out.push(`Live channel: ${SYNC.live ? "joined" : "not joined"} · online: ${navigator.onLine}`);
+  out.push(`Live channel: ${SYNC.live ? "joined" : "not joined"} · online: ${navigator.onLine} · probe: ${SYNC.reach || "n/a"}`);
   out.push(`Last synced ${syncAgo(SYNC.lastOkAt)} · last full sync ${syncAgo(SYNC.lastFullAt)} · last upload ${syncAgo(SYNC.lastPushAt)}`);
   out.push(`Garden code ends …${String(s.household || "").slice(-4)} · cursor ${s.lastPullAt || "none"}`);
   try {
@@ -407,7 +443,13 @@ async function syncCleanOutbox() {
   for (const it of await dbAll("outbox")) {
     const bad = !it || !it.store || !SYNC_STORES.includes(it.store) ||
       it.recordId === undefined || it.recordId === null || it.recordId === "" || /:undefined$|:null$/.test(String(it.id));
-    if (bad) await dbDel("outbox", it.id).catch(() => {});
+    if (bad) { await dbDel("outbox", it.id).catch(() => {}); continue; }
+    // Try counts run up by an unreachable database say nothing about the
+    // change itself; start those over so they upload the moment it's back.
+    if ((it.tries || it.nextTryAt) && syncIsNetError(it.lastError)) {
+      delete it.tries; delete it.nextTryAt; delete it.netFails;
+      await dbPut("outbox", it).catch(() => {});
+    }
   }
 }
 
@@ -749,7 +791,9 @@ async function syncRunCycle({ full, force, gen }) {
   }
   const outbox = await dbAll("outbox").catch(() => []);
   SYNC.pending = outbox.length;
-  SYNC.stuck = outbox.filter(it => it.tries > 0)
+  // While the database can't be reached nothing is "stuck" — it's all just
+  // waiting, and the status line already says why.
+  SYNC.stuck = (pullErr ? [] : outbox.filter(it => it.tries > 0))
     .map(it => ({ label: SYNC_LABELS[it.store] || "A change", reason: it.lastError || "", store: it.store }));
   const pushed = p1.pushed + p2.pushed;
   if (pushed) { SYNC.lastPushAt = now; syncPoke(); }
@@ -757,9 +801,14 @@ async function syncRunCycle({ full, force, gen }) {
     SYNC.failures++;
     SYNC.nextRetryAt = now + Math.min(60000, 4000 * 2 ** Math.min(SYNC.failures - 1, 5));
     syncLogError("pull", pullErr);
+    if (syncIsNetError(pullErr)) {
+      const reach = await syncProbe();
+      if (gen !== SYNC.gen) return { reached: false, stale: true };
+      syncLogError("probe", reach);
+    } else SYNC.reach = "";
     syncSetStatus("error", pullErr);
   } else {
-    SYNC.failures = 0; SYNC.nextRetryAt = 0;
+    SYNC.failures = 0; SYNC.nextRetryAt = 0; SYNC.reach = "";
     SYNC.lastOkAt = SYNC.lastPullAt = now;
     if (full) SYNC.lastFullAt = now;
     // Photos left for next time, and this time made progress: go again soon.
