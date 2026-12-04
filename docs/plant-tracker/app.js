@@ -48,29 +48,80 @@ function tx(store, mode, fn) {
   }));
 }
 
+/* Every record of a merging store remembers what it looked like when it was
+   read. saveRecord compares against that to learn which fields the caller
+   actually changed — so a copy held across a wait (a form left open, a view
+   rendered before the other phone's update arrived) can only write the
+   fields it touched, never put the rest back to how they used to be. */
+const BASES = new WeakMap();
+function trackBase(store, v) {
+  if (!v || !SYNC_MERGE_STORES.includes(store)) return v;
+  for (const r of Array.isArray(v) ? v : [v]) {
+    if (r && typeof r === "object") BASES.set(r, JSON.stringify(r));
+  }
+  return v;
+}
+
 const dbPut = (store, val) => tx(store, "readwrite", s => s.put(val));
 const dbDel = (store, key) => tx(store, "readwrite", s => s.delete(key));
-const dbGet = (store, key) => tx(store, "readonly", s => s.get(key));
-const dbAll = (store) => tx(store, "readonly", s => s.getAll());
+const dbGet = (store, key) => tx(store, "readonly", s => s.get(key)).then(v => trackBase(store, v));
+const dbAll = (store) => tx(store, "readonly", s => s.getAll()).then(v => trackBase(store, v));
 const dbAllByIndex = (store, index, key) =>
-  tx(store, "readonly", s => s.index(index).getAll(key));
+  tx(store, "readonly", s => s.index(index).getAll(key)).then(v => trackBase(store, v));
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
-// Synced mutations: write locally, stamp updatedAt, queue for cloud push.
+// Synced mutations: write locally, stamp, queue for cloud push.
 // (queuePush/queueDelete are no-ops until sync is configured — see sync.js.)
+/* Plants, steps, household settings and the fertilizer shelf are written as
+   a three-way merge: what the caller changed (its copy against what it read),
+   applied onto what is stored NOW. Each changed field gets its own timestamp,
+   which is what lets two phones' edits to one record both survive — a
+   watering here, a health check there. Unchanged fields are left exactly as
+   stored, so a stale copy cannot undo someone else's change, and a save that
+   changes nothing writes nothing. Logs, photos and species are written once
+   and go straight through. */
 async function saveRecord(store, rec) {
-  /* Never stamp a record older than it already is. Two phones keep their
-     own clocks; if the other one runs a little ahead, a watering logged here
-     would carry an OLDER stamp than the copy it replaces — the other phone
-     would ignore it, and this phone's next pull would put the stale copy
-     back, so the card you just cleared returned. A stamp one tick past the
-     previous one is always the newest thing either phone has seen. */
-  let at = new Date().toISOString();
-  if (rec.updatedAt && rec.updatedAt >= at) at = new Date(Date.parse(rec.updatedAt) + 1).toISOString();
-  rec.updatedAt = at;
-  await dbPut(store, rec);
-  await queuePush(store, rec.id);
+  const key = syncKeyOf(store, rec);
+  if (!SYNC_MERGE_STORES.includes(store)) {
+    rec.updatedAt = syncStamp(rec.updatedAt);
+    await dbPut(store, rec);
+    await queuePush(store, key);
+    return rec;
+  }
+  const prev = await tx(store, "readonly", s => s.get(key));
+  const at = syncStamp(prev && (prev.updatedAt || "") > (rec.updatedAt || "") ? prev.updatedAt : rec.updatedAt);
+  let out = rec;
+  if (prev) {
+    const baseStr = BASES.get(rec);
+    const base = baseStr ? JSON.parse(baseStr) : null;
+    out = JSON.parse(JSON.stringify(prev));
+    const fieldAt = Object.assign({}, prev.fieldAt);
+    let changed = false;
+    for (const k of new Set([...Object.keys(rec), ...Object.keys(base || prev)])) {
+      if (k === "id" || k === "updatedAt" || k === "fieldAt") continue;
+      const mine = syncCanon(rec[k]);
+      if (base && mine === syncCanon(base[k])) continue; // the caller never touched it
+      if (mine === syncCanon(prev[k])) continue;          // already so
+      if (rec[k] === undefined) delete out[k]; else out[k] = rec[k];
+      fieldAt[k] = at;
+      changed = true;
+    }
+    if (changed) out.fieldAt = fieldAt;
+    else out = null;
+  }
+  if (out) {
+    out.updatedAt = at;
+    await dbPut(store, out);
+  }
+  // The caller's object ends up mirroring what is stored.
+  const now = out || prev;
+  if (now !== rec) {
+    for (const k of Object.keys(rec)) if (!(k in now)) delete rec[k];
+    Object.assign(rec, JSON.parse(JSON.stringify(now)));
+  }
+  BASES.set(rec, JSON.stringify(rec));
+  if (out) await queuePush(store, key);
   return rec;
 }
 async function removeRecord(store, id) {
@@ -898,10 +949,44 @@ async function openHealthSheet(plants, logs) {
   el.querySelector(".sheet-close").addEventListener("click", closeAnd);
 }
 
+/* Rain is a watering.
+
+   An outdoor plant that took a soaking doesn't need the can, and the owner
+   shouldn't have to tell the app so. Each local day with WX_RAIN_MM or more
+   on the ground (hours already past, so a forecast never counts) becomes a
+   "rain" entry in the plant's history and moves lastWatered forward, the
+   same as a logged watering. Covered plants — under a roof or an overhang —
+   are skipped; that's the plant's `covered` flag. Deterministic ids make it
+   idempotent on both phones. Returns what it applied. */
+async function applyRainfall(plants, wx) {
+  const applied = [];
+  if (!wx) return applied;
+  const byDay = rainfallByDay(wx);
+  if (!byDay.size) return applied;
+  for (const p of plants) {
+    if (p.archived || !isOutdoorPlant(p) || p.covered) continue;
+    for (const [date, mm] of byDay) {
+      if (mm < WX_RAIN_MM) continue;
+      if (p.lastWatered && p.lastWatered >= date) continue;
+      const id = `rain_${p.id}_${date}`;
+      if (await dbGet("logs", id)) continue;
+      const at = date === todayStr() || date === localHourStr().slice(0, 10)
+        ? new Date().toISOString() : new Date(date + "T18:00:00").toISOString();
+      await saveRecord("logs", { id, plantId: p.id, type: "rain", at, by: "Weather", note: `${mm.toFixed(1)} mm of rain`, mm });
+      const soak = q => { if (!q.lastWatered || q.lastWatered < date) q.lastWatered = date; delete q.waterSnooze; };
+      soak(p); // the caller's copy stays in step…
+      await updatePlant(p.id, soak); // …the record is written fresh
+      applied.push({ plant: p, date, mm });
+    }
+  }
+  return applied;
+}
+
 async function viewToday(seq = renderSeq) {
   const plants = await dbAll("plants");
   const hasOutdoor = plants.some(p => !p.archived && isOutdoorPlant(p));
   const wx = hasOutdoor ? await getWeather() : null;
+  if (wx) await applyRainfall(plants, wx);
   const wxFlags = wx ? todayWeatherFlags(wx) : {};
   const care = computeCareTasks(plants);
   const overdue = care.filter(t => t.delta < 0);
@@ -954,6 +1039,20 @@ async function viewToday(seq = renderSeq) {
       // Only advisories earn space, and only when there is one — "nothing
       // dramatic in the forecast" was a card's worth of furniture saying nothing.
       const advisories = weatherAdvisories(wx);
+      // Rain that did the watering in the last three days, so the missing
+      // Water job on a porch plant reads as a fact rather than a mystery.
+      const since = addDays(todayStr(), -3);
+      const rained = allLogs.filter(l => l.type === "rain" && l.at.slice(0, 10) >= since);
+      if (rained.length) {
+        const byDate = new Map();
+        for (const l of rained) { const d = l.at.slice(0, 10); byDate.set(d, (byDate.get(d) || new Set()).add(l.plantId)); }
+        const lines = [...byDate.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([d, ids]) => {
+          const mm = rained.find(l => l.at.slice(0, 10) === d).mm;
+          const names = [...ids].map(id => (plants.find(p => p.id === id) || {}).name).filter(Boolean);
+          return `${typeof mm === "number" ? mm.toFixed(0) + " mm on " : "Rain on "}${d === todayStr() ? "today" : fmtDate(d)} watered ${names.length === 1 ? names[0] : names.length + " porch plants"}`;
+        });
+        advisories.push({ icon: "🌧️", text: `Rain did the watering — ${lines.join("; ")}.` });
+      }
       if (advisories.length) {
         wxBlock = `<div class="card flat wx-card">
           ${advisories.map(a => `<div class="wx-advice">${a.icon} ${esc(a.text)}</div>`).join("")}
@@ -2262,7 +2361,11 @@ async function viewAddEdit(editId = null) {
           <input type="checkbox" id="pOutdoor" ${editing ? (isOutdoorPlant(editing) ? "checked" : "") : (seed.outdoor ? "checked" : "")} style="width:18px;height:18px">
           Lives outdoors (porch, balcony, garden)
         </label>
-        <div class="hint">Outdoor plants get season- and weather-aware care: watering flexes with the season, and live weather flags rain, heat, and frost.</div>
+        <div class="hint">Outdoor plants get season- and weather-aware care: watering flexes with the season, live weather flags heat and frost, and a soaking rain (6 mm or more) is logged as a watering.</div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:10px">
+          <input type="checkbox" id="pCovered" ${editing && editing.covered ? "checked" : ""} style="width:18px;height:18px">
+          Covered from rain (under a roof or overhang)
+        </label>
       </div>
       <div class="field-row">
         <div class="field">
@@ -2483,13 +2586,10 @@ async function viewAddEdit(editId = null) {
     if (typed && typed === confirmedName.trim()) { /* keep sKey as-is */ }
     else if (exact) sKey.value = exact.key;
     else sKey.value = "other";
-    if (editing) {
-      // The form was filled from a copy loaded when it opened; anything that
-      // changed since (a watering from the other phone, a health check that
-      // finished) must not be undone by saving that copy over it.
-      const fresh = await dbGet("plants", plant.id);
-      if (fresh) Object.assign(plant, fresh);
-    }
+    // The form was filled from a copy loaded when it opened. saveRecord only
+    // writes the fields that differ from that copy, so anything that changed
+    // meanwhile — a watering from the other phone, a health check that
+    // finished — is left alone, and what was typed here is what gets saved.
     plant.speciesKey = sKey.value;
     plant.species = typed || guideEntry(sKey.value).name;
     plant.quantity = Math.max(1, parseInt(document.getElementById("pQuantity").value, 10) || 1);
@@ -2501,6 +2601,7 @@ async function viewAddEdit(editId = null) {
       await saveSettings();
     }
     plant.outdoor = outdoorCb.checked;
+    plant.covered = !!document.getElementById("pCovered").checked;
     plant.waterEvery = parseInt(document.getElementById("pWater").value, 10) || 0;
     plant.fertEvery = parseInt(document.getElementById("pFert").value, 10) || 0;
     plant.lastWatered = document.getElementById("pLastWater").value || null;
@@ -2981,6 +3082,26 @@ function openPlantChat(plantId, plantName) {
         ? `<div class="msg-changes">${applied.map(c => `<span class="msg-change">✓ ${esc(c)}</span>`).join("")}</div>`
         : ""));
       if (applied.length) { buzz(8); render(); }
+      /* "Check again": the chat asked for a real assessment. It runs on the
+         photos on file and its result is posted here, and into the
+         transcript, so the next turn can talk about what it found. */
+      if (res.run_health_check) {
+        const running = bubble("ai thinking", "Running a health check on the photos…");
+        try {
+          const h = await aiAssessPlant(plantId);
+          running.remove();
+          const steps = (h.actions || []).slice(0, 3).map(a => a.title);
+          const summary = `Health check: ${h.score}/10 ${h.status}${h.trend && h.trend !== "unknown" ? ", " + h.trend : ""} — ${h.summary}` +
+            (steps.length ? ` Steps: ${steps.join("; ")}.` : "");
+          transcript.push({ role: "assistant", text: summary });
+          bubble("ai", `${healthChip(h, { withLabel: true })} <b>${esc(h.trend && h.trend !== "unknown" ? h.trend : "")}</b><div style="margin-top:6px">${esc(h.summary)}</div>` +
+            (steps.length ? `<div class="msg-changes">${steps.map(t => `<span class="msg-change">→ ${esc(t)}</span>`).join("")}</div>` : ""));
+          buzz(8); render();
+        } catch (err) {
+          running.remove();
+          bubble("ai", `⚠️ Couldn't run the check: ${esc(err.message)}`);
+        }
+      }
     } catch (err) {
       wait.remove();
       bubble("ai", `⚠️ ${esc(err.message)}`);
@@ -3093,8 +3214,8 @@ async function viewPlant(id) {
     return `<span class="badge ${cls}">${label} ${fmtDate(due)}</span>`;
   };
 
-  const logIcons = { water: "💧", fertilize: "🌾", repot: "🪴", prune: "✂️", note: "📝", ai: "✨", check: "💦" };
-  const logVerbs = { water: "Watered", fertilize: "Fertilized", repot: "Repotted", prune: "Pruned", check: "Checked" };
+  const logIcons = { water: "💧", fertilize: "🌾", repot: "🪴", prune: "✂️", note: "📝", ai: "✨", check: "💦", rain: "🌧️" };
+  const logVerbs = { water: "Watered", fertilize: "Fertilized", repot: "Repotted", prune: "Pruned", check: "Checked", rain: "Rain" };
   const logLine = (l) => {
     if (l.type === "ai") return `Health check${typeof l.score === "number" ? ` ${l.score}/10` : ""} — ${esc(l.note)}`;
     if (l.type === "note") return esc(l.note);
@@ -3745,13 +3866,16 @@ async function viewSettings() {
       <h2 style="margin-top:0">Real-time sync</h2>
       <p class="subtitle" id="syncStatus">${syncStatusText()}</p>
       ${syncConfigured() ? `
+        <div class="sync-detail" id="syncDetail">${syncDetailHTML()}</div>
         <p class="subtitle">You and everyone you've paired share one live database — waterings, photos, and checklists appear on the other phone within seconds.</p>
         <button class="btn block" id="pairBtn" style="margin-bottom:10px">Pair another phone</button>
         <div id="pairBox"></div>
         <div class="action-row">
           <button class="btn secondary" id="syncNowBtn">Sync now</button>
           <button class="btn danger" id="syncOffBtn">Disconnect</button>
-        </div>` : `
+        </div>
+        <button class="btn small secondary" id="syncReportBtn" style="margin-top:10px">Copy sync report</button>
+        <p class="hint" style="font-size:.78rem;margin-top:6px">If the two phones ever disagree, the report says why. It contains no keys or links.</p>` : `
         <div class="join-box">
           <b>Already have a garden on another device?</b>
           <p class="subtitle" style="margin:4px 0 10px">Paste the pairing link from that device — this is the only way to join an existing garden. Typing the database details below starts a <em>new, empty</em> one.</p>
@@ -4045,13 +4169,19 @@ async function viewSettings() {
   const syncNowBtn = document.getElementById("syncNowBtn");
   if (syncNowBtn) {
     syncNowBtn.addEventListener("click", async () => {
+      if (syncNowBtn.disabled) return;
+      syncNowBtn.disabled = true;
       toast("Syncing…");
-      if (!SYNC.client) await syncConnect();
-      // Tapped by hand, "Sync now" should leave nothing to doubt: re-read the
-      // whole household rather than trust the cursor.
-      else { await syncFlushOutbox(); await syncPull({ full: true }); }
-      toast(SYNC.status === "online" ? "Up to date ✓" : "Sync problem — see status");
+      // Tapped by hand, "Sync now" should leave nothing to doubt: everything,
+      // both ways, and an answer that says what actually happened.
+      const res = await syncNow();
+      toast(res.message);
       render();
+    });
+    document.getElementById("syncReportBtn").addEventListener("click", async () => {
+      const text = await syncReport();
+      try { await navigator.clipboard.writeText(text); toast("Sync report copied"); }
+      catch { prompt("Copy this report:", text); }
     });
     document.getElementById("syncOffBtn").addEventListener("click", async () => {
       if (!confirm("Turn off sync on this phone? Local data stays; the cloud copy is untouched.")) return;
@@ -4445,23 +4575,8 @@ async function render() {
   if (syncConfigured()) syncConnect().catch(() => {});
   maybeAutoSyncCalendar();
 
-  /* Realtime carries changes while the app is open, and a 60s timer backstops
-     it. Neither helps the moment you unlock your phone and look: the realtime
-     socket may have been dropped in the background, and the timer can be 59
-     seconds away. Pull on the way back in, so what you see is current. */
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
-    if (!syncConfigured()) return;
-    if (SYNC.client) { syncFlushOutbox().catch(() => {}); syncPull().catch(() => {}); }
-    else syncConnect().catch(() => {});
-  });
-
-  window.addEventListener("online", () => {
-    if (syncConfigured()) {
-      if (SYNC.client) { syncFlushOutbox().catch(() => {}); syncPull().catch(() => {}); }
-      else syncConnect().catch(() => {});
-    }
-  });
+  // Coming back to the app, going online, the heartbeat and the live channel
+  // are all the sync engine's own business now — see syncInstallLifecycle.
 
   /* Keeping the app up to date. Registering and walking away isn't enough: a
      new worker can install, activate and claim this page while the page goes
