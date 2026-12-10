@@ -23,7 +23,7 @@
    the cloud, decides what a pull has yet to see). */
 "use strict";
 
-const SYNC_BUILD = "sync-4";
+const SYNC_BUILD = "sync-5";
 
 const SYNC = {
   client: null, clientKey: "",
@@ -42,7 +42,7 @@ const SYNC = {
   clockFloor: "",     // newest stamp seen from any phone
   hiddenAt: 0,
   dl: { budget: 0, got: 0 },
-  reach: "",          // why the cloud can't be reached: refused | gone | offline
+  reach: "",          // why the cloud can't be reached: refused | slow | gone | offline
   storedPhotos: null, // image names the cloud held at the last full sync
   log: [],            // recent errors, for the report
 };
@@ -183,7 +183,8 @@ async function acceptPairing(payload) {
 // ---------------------------------------------------------------------------
 // Errors, in words
 // ---------------------------------------------------------------------------
-const syncIsNetError = m => /Failed to fetch|NetworkError|Load failed|timed out|network connection|offline|aborted|cancell?ed|fetch failed|ERR_/i.test(String(m || ""));
+const syncErrText = e => (e && e.message) || (e ? String(e) : "request was cut off");
+const syncIsNetError = m => /Failed to fetch|NetworkError|Load failed|timed out|request was cut off|network connection|offline|aborted|cancell?ed|fetch failed|ERR_/i.test(String(m || ""));
 
 // Supabase's raw errors are accurate but opaque. Translate the ones this
 // setup can actually produce into the next action to take.
@@ -204,6 +205,8 @@ function syncFriendlyError(msg) {
     // probe (syncProbe) has told them apart where it could.
     if (SYNC.reach === "refused")
       return "the Supabase project is answering but turning the app away. It is almost certainly paused, or over its free plan limit. Open supabase.com on a computer, open the project, and press Restore (or clear the usage warning). Nothing is lost: everything waiting here uploads once it is back.";
+    if (SYNC.reach === "slow")
+      return "the database is there but slow to answer right now. Nothing is lost; it keeps retrying on its own and usually clears within a minute or two.";
     if (SYNC.reach === "gone")
       return "this phone can't reach the project's address at all, though it is online. Turn off any VPN or content blocker for this app and try again. If the project was deleted in Supabase, the garden needs a new one.";
     if (SYNC.reach === "offline")
@@ -236,8 +239,15 @@ async function syncProbe() {
   const s = state.settings.sync;
   try {
     await syncDeadline(fetch(s.url + "/rest/v1/?probe=" + Date.now(), { mode: "no-cors", cache: "no-store" }), 8000, "probing");
-    SYNC.reach = "refused";
-  } catch { SYNC.reach = "gone"; }
+  } catch { return (SYNC.reach = "gone"); }
+  /* The server is there. Before calling the project paused, ask it the
+     smallest real question. If that works, the project is fine and it was the
+     big read that failed — a slow connection, or a database still waking. */
+  try {
+    const { error } = await syncDeadline(SYNC.client.from("records").select("id").limit(1), 12000, "probing");
+    if (!error) SYNC.reach = "slow";
+    else SYNC.reach = syncIsNetError(error.message) ? "refused" : "";
+  } catch { SYNC.reach = "refused"; }
   return SYNC.reach;
 }
 
@@ -321,7 +331,7 @@ async function syncReport() {
       counts.push(`${store} ${all.length}${store === "photos" ? ` (${all.filter(p => !p.blob).length} without image)` : ""}`);
     }
     out.push(`On this phone: ${counts.join(", ")}`);
-  } catch (e) { out.push(`Could not read the local database: ${e.message || e}`); }
+  } catch (e) { out.push(`Could not read the local database: ${syncErrText(e)}`); }
   out.push(SYNC.log.length ? "Recent errors:" : "Recent errors: none");
   for (const l of SYNC.log) out.push(`  ${l.at} [${l.where}]${l.n ? " ×" + l.n : ""} ${l.msg}`);
   return out.join("\n");
@@ -402,7 +412,7 @@ function syncFetch(input, init = {}) {
     else init.signal.addEventListener("abort", () => ctl.abort(), { once: true });
   }
   return fetch(input, { ...init, signal: ctl.signal })
-    .catch(e => { throw (e && e.name === "AbortError") ? new Error("timed out waiting for the database") : e; })
+    .catch(e => { throw (!e || e.name === "AbortError") ? new Error("timed out waiting for the database") : e; })
     .finally(() => clearTimeout(timer));
 }
 
@@ -557,7 +567,7 @@ async function syncPushAll(force) {
         if (cur && cur.at === it.at && cur.op === it.op) await dbDel("outbox", it.id);
         pushed++; netRun = 0;
       } catch (e) {
-        const msg = e.message || String(e);
+        const msg = syncErrText(e);
         const net = syncIsNetError(msg);
         const cur = await dbGet("outbox", it.id).catch(() => null);
         if (cur && cur.at === it.at) {
@@ -678,12 +688,21 @@ async function syncPullRows(full) {
   let newest = s.lastPullAt || "";
   const seen = full ? new Map() : null;
   let rows = 0, changed = 0, inclusive = false, lastIds = new Set();
+  /* A full sync used to download every record in the garden, every time the
+     app opened: thousands of rows, most of them already here. On a slow
+     connection or a database just waking up that read timed out, and sync
+     reported it couldn't reach the database at all. It now reads a manifest —
+     each row's id and edit stamp, a fraction of the size — and then fetches
+     only the rows this phone lacks or holds a different version of. */
+  const PAGE = full ? 1000 : 500;
+  const need = [];
   for (;;) {
-    let q = SYNC.client.from("records").select("*")
+    let q = SYNC.client.from("records")
+      .select(full ? "id,store,deleted,updated_at,at:data->>updatedAt" : "*")
       .eq("household", s.household)
       .order("updated_at", { ascending: true })
       .order("id", { ascending: true })
-      .limit(500);
+      .limit(PAGE);
     // Later pages re-include the boundary instant: rows sharing the last
     // row's timestamp must not fall between two pages.
     if (since) q = inclusive ? q.gte("updated_at", since) : q.gt("updated_at", since);
@@ -693,18 +712,39 @@ async function syncPullRows(full) {
     const fresh = data.filter(r => !lastIds.has(r.id));
     for (const row of fresh) {
       rows++;
-      if (seen) seen.set(row.store + ":" + syncKeyOf(row.store, row.data), { at: (row.data && row.data.updatedAt) || "", deleted: !!row.deleted });
+      if (seen) {
+        const prefix = s.household + ":" + row.store + ":";
+        const recId = String(row.id).startsWith(prefix) ? String(row.id).slice(prefix.length) : "";
+        seen.set(row.store + ":" + recId, { at: row.at || "", deleted: !!row.deleted });
+        if (!recId || !SYNC_STORES.includes(row.store)) continue;
+        syncNoteStamp(row.at);
+        const local = await dbGet(row.store, recId).catch(() => null);
+        if (row.deleted ? !!local
+          : (!local || (local.updatedAt || "") !== (row.at || "") || (row.store === "photos" && !local.blob))) need.push(row.id);
+        continue;
+      }
       // One row we can't apply must not stop the rest.
       try { if (await applyRemoteRow(row)) changed++; }
-      catch (e) { syncLogError("apply " + row.store, e.message || String(e)); }
+      catch (e) { syncLogError("apply " + row.store, syncErrText(e)); }
     }
     const last = data[data.length - 1].updated_at;
     if (Date.parse(last) > (Date.parse(newest) || 0)) newest = last;
-    if (data.length < 500) break;
+    if (data.length < PAGE) break;
     // A page of nothing new at an inclusive boundary: step past that instant.
     inclusive = !(inclusive && !fresh.length && last === since);
     since = last;
     lastIds = new Set(data.map(r => r.id));
+  }
+  // The rows the manifest says differ, in full, a batch at a time.
+  for (let i = 0; i < need.length; i += 60) {
+    const { data, error } = await syncDeadline(
+      SYNC.client.from("records").select("*").in("id", need.slice(i, i + 60)),
+      SYNC_T.request + 5000, "reading changes");
+    if (error) throw new Error(error.message);
+    for (const row of data || []) {
+      try { if (await applyRemoteRow(row)) changed++; }
+      catch (e) { syncLogError("apply " + row.store, syncErrText(e)); }
+    }
   }
   let queued = 0;
   if (seen) queued = await syncReconcile(seen);
@@ -739,7 +779,7 @@ async function syncReconcile(seen) {
       if (!res.data || res.data.length < 1000) break;
     }
     stored = SYNC.storedPhotos = names;
-  } catch (e) { syncLogError("photo list", e.message || String(e)); }
+  } catch (e) { syncLogError("photo list", syncErrText(e)); }
 
   for (const store of SYNC_STORES) {
     for (const rec of await dbAll(store)) {
@@ -771,7 +811,7 @@ async function syncRunCycle({ full, force, gen }) {
   const p1 = await syncPushAll(force);
   let pullErr = "", pulled = { rows: 0, changed: 0, queued: 0 };
   try { pulled = await syncPullRows(full); }
-  catch (e) { pullErr = e.message || String(e); }
+  catch (e) { pullErr = syncErrText(e); }
   let p2 = { pushed: 0, failedNet: [] };
   if (!pullErr && (pulled.queued || SYNC.requeued || p1.aborted)) p2 = await syncPushAll(force);
   if (gen !== SYNC.gen) return { reached: !pullErr, stale: true };
@@ -838,7 +878,7 @@ function syncCycle(opts = {}) {
   SYNC.wantFull = SYNC.wantForce = SYNC.again = false;
   const run = syncRunCycle({ full, force, gen })
     .catch(e => {
-      const msg = e.message || String(e);
+      const msg = syncErrText(e);
       if (gen === SYNC.gen) { syncLogError("cycle", msg); syncSetStatus("error", msg); SYNC.failures++; SYNC.nextRetryAt = Date.now() + 8000; }
       return { reached: false, error: msg };
     })
@@ -867,7 +907,7 @@ async function syncNow() {
     // Let a cycle already in flight finish, then run the real one.
     if (SYNC.cycle) await syncDeadline(SYNC.cycle, 30000, "finishing the sync in progress").catch(() => { SYNC.gen++; SYNC.cycle = null; });
     res = await syncDeadline(syncCycle({ full: true, force: true }), 60000, "syncing");
-  } catch (e) { res = { reached: false, error: e.message || String(e) }; }
+  } catch (e) { res = { reached: false, error: syncErrText(e) }; }
   if (!res.reached) return { ok: false, message: "Can't reach the shared database — " + syncFriendlyError(res.error || SYNC.statusMsg) };
   if (res.stuck) return { ok: true, message: `Synced ✓ — ${res.stuck} change${res.stuck === 1 ? "" : "s"} still can't upload (see below)` };
   return { ok: true, message: "Up to date ✓" };
@@ -1043,8 +1083,8 @@ async function syncConnect(seed = false) {
     const res = await syncCycle({ full: true, force: true });
     return !!res.reached;
   } catch (e) {
-    syncLogError("connect", e.message || String(e));
-    syncSetStatus("error", e.message || "could not connect");
+    syncLogError("connect", syncErrText(e));
+    syncSetStatus("error", syncErrText(e));
     return false;
   }
 }
